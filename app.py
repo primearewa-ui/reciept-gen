@@ -7,6 +7,7 @@ import os
 import random
 import time
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import httpx
@@ -14,6 +15,7 @@ from fastapi import FastAPI, HTTPException, Request
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
+from reportlab.lib.utils import ImageReader
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("receiptgen")
@@ -130,17 +132,29 @@ def btn(label: str, callback: str) -> dict:
     return {"text": label, "callback_data": callback}
 
 
-def money(value: float) -> str:
-    return f"{CURRENCY} {value:,.2f}"
+def decimal_amount(value) -> Decimal:
+    amount = Decimal(str(value))
+    if not amount.is_finite():
+        raise ValueError("Amount must be a finite number.")
+    return amount
+
+
+def money(value, currency=None) -> str:
+    return f"{currency or CURRENCY} {decimal_amount(value):,.2f}"
 
 
 async def welcome(chat: int, language: tuple) -> None:
     await say(
         chat,
-        f"💎 <b>{html.escape(language[1])}</b>\n\nChoose an option below.",
+        f"💎 <b>{html.escape(language[1])}</b>\n\n"
+        "🧾 New Receipt: record a sale and get a PNG and PDF.\n"
+        "🎨 Designs: choose your receipt style.\n"
+        "📦 Orders: mark payment status and prepare reminders.\n"
+        "Statuses are set by you; bank payments are not checked.",
         keys=[
             [language[2], language[3]],
-            ["🎨 Designs", "👤 Profile"],
+            ["🎨 Designs", "🖼 My Logo"],
+            ["📦 Orders", "👤 Profile"],
             ["📊 Sales History", "📈 Sales Summary"],
             [language[4], language[5]],
             [language[6]],
@@ -154,7 +168,8 @@ def style_name(number: int) -> str:
 
 
 def draw_receipt(business: dict, customer: str, items: list, number: int,
-                 pro: bool, style: int = 0, banner=None) -> bytes:
+                 pro: bool, style: int = 0, banner=None, logo_image=None) -> bytes:
+    """Render one of 24 combinations of layout and colour."""
     width = 900
     height = 650 + 76 * len(items)
     layout, brand = style // 8, COLORS[style % 8][1]
@@ -162,40 +177,59 @@ def draw_receipt(business: dict, customer: str, items: list, number: int,
     image = Image.new("RGB", (width, height), paper)
     draw = ImageDraw.Draw(image)
 
-    def put(x, y, value, size=30, fill=None, anchor="la"):
-        draw.text((x, y), str(value), font=ImageFont.load_default(size=size), fill=fill or ink, anchor=anchor)
+    def put(x, y, value, size=30, fill=None, anchor="la", max_width=None):
+        value = str(value)
+        font = ImageFont.load_default(size=size)
+        while max_width and draw.textlength(value, font=font) > max_width and size > 13:
+            size -= 1
+            font = ImageFont.load_default(size=size)
+        while max_width and value and draw.textlength(value, font=font) > max_width:
+            value = value[:-2]
+        draw.text((x, y), value, font=font, fill=fill or ink, anchor=anchor)
 
     if banner is not None:
         image.paste(ImageOps.fit(banner.convert("RGB"), (900, 180)), (0, 0))
         draw.rectangle((0, 180, width, 192), fill=brand)
-    elif layout == 1:
-        draw.rectangle((0, 0, width, 18), fill=brand)
     else:
-        draw.rectangle((0, 0, width, 180), fill=brand)
-
-    if banner is None:
+        if layout == 1:
+            draw.rectangle((0, 0, width, 18), fill=brand)
+        else:
+            draw.rectangle((0, 0, width, 180), fill=brand)
         header_fill = "white" if layout != 1 else brand
-        put(55, 48, business.get("name", "My Business")[:38], 52, header_fill)
+        put(55, 48, business.get("name", "My Business"), 52, header_fill, max_width=620 if logo_image else 790)
         if business.get("phone"):
-            put(55, 115, business["phone"][:45], 25, header_fill)
-        if business.get("address") and layout != 1:
-            put(55, 148, business["address"][:55], 20, header_fill)
+            put(55, 112, business["phone"], 25, header_fill, max_width=620 if logo_image else 790)
+        if business.get("address"):
+            put(55, 148, business["address"], 20, header_fill, max_width=620 if logo_image else 790)
+    if logo_image is not None:
+        logo = ImageOps.contain(logo_image.convert("RGB"), (125, 125))
+        image.paste(logo, (width - 155 + (125 - logo.width) // 2, 28 + (125 - logo.height) // 2))
 
-    stamp = datetime.now(timezone.utc).astimezone().strftime("%d %b %Y, %H:%M")
-    put(55, 225, f"RECEIPT #{number}  ·  {stamp}", 25)
-    put(55, 270, f"Customer: {customer[:45]}", 30)
-    y = 345
-    total = 0.0
-    for name, quantity, unit_price in items:
-        line_total = quantity * unit_price
+    stamp = datetime.now(timezone.utc).strftime("%d %b %Y, %H:%M UTC")
+    put(55, 218, f"RECEIPT #{number}", 28, brand if layout != 2 else ink)
+    put(845, 218, stamp, 22, ink, "ra", 330)
+    put(55, 270, f"Customer: {customer}", 29, ink, max_width=790)
+    put(55, 315, "ITEM", 19, ink)
+    put(455, 315, "QTY", 19, ink, "ma")
+    put(640, 315, "UNIT", 19, ink, "ra")
+    put(845, 315, "AMOUNT", 19, ink, "ra")
+    y = 355
+    total = Decimal("0")
+    for index, (name, quantity, unit_price) in enumerate(items):
+        line_total = quantity * decimal_amount(unit_price)
         total += line_total
-        put(55, y, f"{name[:30]}  x{quantity}", 27)
-        put(845, y, f"{line_total:,.2f}", 27, anchor="ra")
+        if index % 2 == 0 and layout != 2:
+            draw.rounded_rectangle((42, y - 8, 858, y + 55), radius=12, fill=(247, 248, 252))
+        put(55, y, name, 27, ink, max_width=340)
+        put(455, y, str(quantity), 24, ink, "ma", 85)
+        put(640, y, f"{decimal_amount(unit_price):,.2f}", 23, ink, "ra", 170)
+        put(845, y, f"{line_total:,.2f}", 27, ink, "ra", 190)
         y += 76
     draw.line((55, y, 845, y), fill=brand, width=4)
-    put(55, y + 35, "TOTAL", 45)
-    put(845, y + 35, money(total), 45, ink if layout == 2 else brand, "ra")
-    put(450, y + 135, "Issued by the seller. Not a bank payment confirmation.", 20, (130, 130, 130), "ma")
+    put(55, y + 35, "TOTAL", 40, ink)
+    put(845, y + 35, money(total), 40, ink if layout == 2 else brand, "ra", 510)
+    disclaimer_color = (195, 200, 210) if layout == 2 else (105, 105, 105)
+    put(450, y + 135, "Issued by the seller. Not a bank payment confirmation.", 22, disclaimer_color, "ma", 790)
     if not pro:
         put(450, y + 190, "Made with ReceiptGen", 24, brand, "ma")
 
@@ -204,55 +238,89 @@ def draw_receipt(business: dict, customer: str, items: list, number: int,
     return output.getvalue()
 
 
-def make_pdf(business: dict, customer: str, items: list, number: int, total: float) -> bytes:
+def make_pdf(business: dict, customer: str, items: list, number: int, total,
+             style: int = 0, pro: bool = False, logo_image=None, banner=None) -> bytes:
+    """Vector PDF: the chosen colour and branding match the PNG receipt."""
     output = io.BytesIO()
     pdf = canvas.Canvas(output, pagesize=A4)
     page_width, page_height = A4
     x = 48
     y = page_height - 55
+    color = COLORS[style % 8][1]
+    layout = style // 8
     pdf.setTitle(f"Receipt {number}")
+    pdf.setFillColorRGB(*(channel / 255 for channel in color))
+    pdf.rect(0, page_height - 15, page_width, 15, fill=1, stroke=0)
+    if banner is None and layout in (0, 2):
+        pdf.setFillColorRGB(*(channel / 255 for channel in color) if layout == 0 else (0.07, 0.09, 0.15))
+        pdf.rect(0, page_height - 120, page_width, 105, fill=1, stroke=0)
+    if banner is not None:
+        banner_buffer = io.BytesIO()
+        ImageOps.fit(banner.convert("RGB"), (900, 180)).save(banner_buffer, format="PNG")
+        banner_buffer.seek(0)
+        pdf.drawImage(ImageReader(banner_buffer), x, y - 70, width=page_width - 2*x, height=75)
+        y -= 92
+    if logo_image is not None:
+        logo_buffer = io.BytesIO()
+        ImageOps.contain(logo_image.convert("RGB"), (200, 200)).save(logo_buffer, format="PNG")
+        logo_buffer.seek(0)
+        pdf.drawImage(ImageReader(logo_buffer), page_width - x - 65, y - 50, width=65, height=50, preserveAspectRatio=True, anchor="c")
+    if banner is None and layout in (0, 2):
+        pdf.setFillColorRGB(1, 1, 1)
+    else:
+        pdf.setFillColorRGB(*(channel / 255 for channel in color))
     pdf.setFont("Helvetica-Bold", 19)
-    pdf.drawString(x, y, business.get("name", "My Business")[:55])
+    pdf.drawString(x, y, business.get("name", "My Business")[:38])
     y -= 23
     pdf.setFont("Helvetica", 9)
     for detail in (business.get("phone", ""), business.get("address", "")):
         if detail:
-            pdf.drawString(x, y, detail[:95])
+            pdf.drawString(x, y, detail[:70])
             y -= 14
-    y -= 15
+    y -= 25
+    pdf.setFillColorRGB(0.2, 0.2, 0.24)
     pdf.setFont("Helvetica-Bold", 13)
     pdf.drawString(x, y, f"RECEIPT #{number}")
     y -= 20
     pdf.setFont("Helvetica", 10)
-    pdf.drawString(x, y, f"Date: {datetime.now().astimezone().strftime('%d %b %Y %H:%M')}")
+    pdf.drawString(x, y, f"Date: {datetime.now(timezone.utc).strftime('%d %b %Y %H:%M UTC')}")
     y -= 18
-    pdf.drawString(x, y, f"Customer: {customer[:80]}")
+    pdf.drawString(x, y, f"Customer: {customer[:60]}")
     y -= 28
     pdf.setFont("Helvetica-Bold", 10)
     pdf.drawString(x, y, "Item")
-    pdf.drawRightString(page_width - x - 120, y, "Qty")
+    pdf.drawRightString(page_width - x - 225, y, "Qty")
+    pdf.drawRightString(page_width - x - 125, y, "Unit price")
     pdf.drawRightString(page_width - x, y, "Amount")
     y -= 12
     pdf.line(x, y, page_width - x, y)
     y -= 20
     pdf.setFont("Helvetica", 10)
     for name, quantity, unit_price in items:
-        if y < 90:
+        if y < 130:
             pdf.showPage()
             y = page_height - 55
             pdf.setFont("Helvetica", 10)
-        pdf.drawString(x, y, name[:55])
-        pdf.drawRightString(page_width - x - 120, y, str(quantity))
-        pdf.drawRightString(page_width - x, y, f"{quantity * unit_price:,.2f}")
+        pdf.drawString(x, y, name[:35])
+        pdf.drawRightString(page_width - x - 225, y, str(quantity))
+        pdf.drawRightString(page_width - x - 125, y, f"{decimal_amount(unit_price):,.2f}")
+        pdf.drawRightString(page_width - x, y, f"{quantity * decimal_amount(unit_price):,.2f}")
         y -= 19
+    if y < 115:
+        pdf.showPage()
+        y = page_height - 55
     y -= 8
     pdf.line(x, y, page_width - x, y)
     y -= 25
+    pdf.setFillColorRGB(*(channel / 255 for channel in color))
     pdf.setFont("Helvetica-Bold", 14)
     pdf.drawRightString(page_width - x, y, f"TOTAL: {money(total)}")
-    y -= 45
+    y -= 36
+    pdf.setFillColorRGB(0.4, 0.4, 0.4)
     pdf.setFont("Helvetica", 8)
     pdf.drawCentredString(page_width / 2, y, "Issued by the seller. Not a bank payment confirmation.")
+    if not pro:
+        pdf.drawCentredString(page_width / 2, y - 16, "Made with ReceiptGen")
     pdf.save()
     return output.getvalue()
 
@@ -275,8 +343,8 @@ def parse_receipt(text: str):
             except ValueError:
                 raise ValueError("Each item needs a name and price.")
         try:
-            unit_price = float(price_text)
-        except ValueError:
+            unit_price = decimal_amount(price_text)
+        except (ValueError, InvalidOperation):
             raise ValueError("Item prices must be numbers.")
         if not name or not (0 < quantity <= 100000 and 0 <= unit_price < 1e10):
             raise ValueError("Check the item quantity and price.")
@@ -325,7 +393,8 @@ async def designs(chat: int, uid: int, page: int) -> None:
         rows.append(row)
     rows.append([btn(("• " if index == page else "") + LAYOUTS[index], f"page:{index}") for index in range(3)])
     if pro:
-        rows.append([btn("🖌 My personal design", "custom")])
+        rows.append([btn("🖼 Upload logo", "logo"), btn("🗑 Remove logo", "logo:remove")])
+        rows.append([btn("🖌 Request custom banner", "custom")])
     await say(chat, f"🎨 <b>24 designs</b>\nYours: {style_name(await get_style(uid))}", rows, fx="fire")
 
 
@@ -339,10 +408,23 @@ async def pick(chat: int, uid: int, number: int) -> None:
     await tg("sendPhoto", {"chat_id": chat, "caption": f"✅ {style_name(number)} selected"}, {"photo": ("preview.png", preview, "image/png")})
 
 
+RECORD_SALE = """
+redis.call('LPUSH', KEYS[1], ARGV[1])
+local old = redis.call('LRANGE', KEYS[1], 100, -1)
+redis.call('LTRIM', KEYS[1], 0, 99)
+for _, raw in ipairs(old) do
+    local ok, sale = pcall(cjson.decode, raw)
+    if ok and type(sale) == 'table' and sale.number then
+        redis.call('HDEL', KEYS[2], tostring(sale.number))
+    end
+end
+return 1
+"""
+
+
 async def record_sale(uid: int, record: dict) -> None:
-    key = f"r:sales:{uid}"
-    await redis("LPUSH", key, json.dumps(record, ensure_ascii=False))
-    await redis("LTRIM", key, 0, 99)
+    await redis("EVAL", RECORD_SALE, 2, f"r:sales:{uid}", f"r:status:{uid}",
+                json.dumps(record, ensure_ascii=False, default=str))
 
 
 async def make_receipt(chat: int, uid: int, raw_text: str, language: tuple) -> None:
@@ -378,12 +460,28 @@ async def make_receipt(chat: int, uid: int, raw_text: str, language: tuple) -> N
         except Exception:
             log.exception("Could not load user's custom receipt banner")
 
-    total = sum(quantity * price for _, quantity, price in items)
-    png = draw_receipt(business, customer, items, number, pro, style, banner)
-    pdf_bytes = make_pdf(business, customer, items, number, total)
+    logo_image = await get_logo(uid) if pro else None
+    total = sum((quantity * decimal_amount(price) for _, quantity, price in items), Decimal("0"))
+    png = draw_receipt(business, customer, items, number, pro, style, banner, logo_image)
+    pdf_bytes = make_pdf(business, customer, items, number, total, style, pro, logo_image, banner)
 
-    await tg("sendPhoto", {"chat_id": chat, "caption": f"🧾 Receipt #{number} · {money(total)}"}, {"photo": ("receipt.png", png, "image/png")})
-    await tg("sendDocument", {"chat_id": chat, "caption": f"📄 PDF copy · Receipt #{number}"}, {"document": ("receipt.pdf", pdf_bytes, "application/pdf")})
+    try:
+        photo_result = await tg("sendPhoto", {"chat_id": chat, "caption": f"🧾 Receipt #{number} · {money(total)}"}, {"photo": ("receipt.png", png, "image/png")})
+    except httpx.HTTPStatusError as error:
+        if 400 <= error.response.status_code < 500:
+            await redis("DECR", daily_key)
+        raise
+    if not photo_result.get("ok"):
+        await redis("DECR", daily_key)
+        raise RuntimeError("Receipt image could not be delivered")
+    pdf_delivered = False
+    try:
+        pdf_result = await tg("sendDocument", {"chat_id": chat, "caption": f"📄 PDF copy · Receipt #{number}"}, {"document": ("receipt.pdf", pdf_bytes, "application/pdf")})
+        pdf_delivered = bool(pdf_result.get("ok"))
+    except httpx.HTTPError:
+        log.warning("Receipt PDF delivery failed for receipt %s", number)
+    if not pdf_delivered:
+        log.warning("Receipt PDF could not be delivered for receipt %s", number)
 
     await record_sale(uid, {
         "number": number,
@@ -394,6 +492,27 @@ async def make_receipt(chat: int, uid: int, raw_text: str, language: tuple) -> N
         "currency": CURRENCY,
     })
     await redis("INCR", "r:made")
+    pdf_notice = "" if pdf_delivered else "The PDF could not be delivered; the receipt image was sent.\n\n"
+    await say(chat, f"{pdf_notice}📦 <b>Order #{number}</b> is saved. Mark its payment status when you know it. "
+                    "The bot does not check bank payments.",
+              [[btn("Mark unpaid", f"status:unpaid:{number}"), btn("Mark paid", f"status:paid:{number}")],
+               [btn("View order", f"order:{number}")]])
+
+
+async def get_logo(uid: int):
+    file_id = await redis("GET", f"r:logo:{uid}")
+    if not file_id:
+        return None
+    try:
+        raw = await download_telegram_file(str(file_id))
+        with Image.open(io.BytesIO(raw)) as image:
+            if image.width * image.height > 16_000_000:
+                raise ValueError("Logo dimensions are too large")
+            image.load()
+            return ImageOps.exif_transpose(image).convert("RGB")
+    except Exception as error:
+        log.warning("Could not load business logo: %s", type(error).__name__)
+        return None
 
 
 async def download_telegram_file(file_id: str) -> bytes:
@@ -403,6 +522,8 @@ async def download_telegram_file(file_id: str) -> bytes:
     file_path = result["result"]["file_path"]
     response = await http.get(f"https://api.telegram.org/file/bot{TOKEN}/{file_path}")
     response.raise_for_status()
+    if len(response.content) > 5_000_000:
+        raise ValueError("Image is too large; use a photo under 5 MB.")
     return response.content
 
 
@@ -426,31 +547,126 @@ async def buy(chat: int) -> None:
     )
 
 
-async def sales_history(chat: int, uid: int) -> None:
-    records = await redis("LRANGE", f"r:sales:{uid}", 0, 9) or []
-    if not records:
-        await say(chat, "📊 You don't have any saved sales yet. Create your first receipt to start your history.")
-        return
-    lines = ["📊 <b>Your latest sales</b>"]
+async def get_sales(uid: int, limit: int = 100) -> list:
+    records = await redis("LRANGE", f"r:sales:{uid}", 0, limit - 1) or []
+    sales = []
     for raw in records:
         try:
             sale = json.loads(raw)
-            lines.append(f"#{sale['number']} · {html.escape(sale['customer'])} · <b>{money(float(sale['total']))}</b>")
-        except Exception:
+            if isinstance(sale, dict) and int(sale["number"]) > 0:
+                decimal_amount(sale.get("total", 0))
+                sales.append(sale)
+        except (ValueError, InvalidOperation, TypeError, KeyError):
+            log.warning("Ignoring an invalid saved order")
+    return sales
+
+
+async def find_sale(uid: int, number: int):
+    return next((sale for sale in await get_sales(uid) if int(sale["number"]) == number), None)
+
+
+async def sales_history(chat: int, uid: int, page: int = 0) -> None:
+    sales = await get_sales(uid)
+    if not sales:
+        return await say(chat, "📊 No saved sales yet. Create a receipt to start your history.")
+    page = max(0, min(page, (len(sales) - 1) // 10))
+    lines = [f"📊 <b>Receipt history · page {page + 1}</b>"]
+    rows = []
+    for sale in sales[page * 10:(page + 1) * 10]:
+        number = int(sale["number"])
+        lines.append(f"#{number} · {html.escape(str(sale.get('customer', 'Customer')))} · "
+                     f"<b>{html.escape(money(sale.get('total', 0), sale.get('currency')))}</b>")
+        rows.append([btn(f"View order #{number}", f"order:{number}")])
+    navigation = []
+    if page > 0:
+        navigation.append(btn("◀ Previous", f"historypage:{page - 1}"))
+    if (page + 1) * 10 < len(sales):
+        navigation.append(btn("Next ▶", f"historypage:{page + 1}"))
+    if navigation:
+        rows.append(navigation)
+    lines.append("\nOpen an order to mark its status. Only your latest 100 are kept.")
+    await say(chat, "\n".join(lines), rows)
+
+
+async def orders(chat: int, uid: int, page: int = 0) -> None:
+    sales = await get_sales(uid)
+    if not sales:
+        return await say(chat, "📦 No orders yet. Create a receipt to add your first order.")
+    statuses = await redis("HMGET", f"r:status:{uid}", *(str(sale["number"]) for sale in sales))
+    outstanding = [(sale, status) for sale, status in zip(sales, statuses or []) if status == "unpaid"]
+    unmarked = sum(status not in ("paid", "unpaid") for status in statuses or [])
+    page = max(0, min(page, (len(outstanding) - 1) // 8)) if outstanding else 0
+    lines = ["📦 <b>Your orders</b>", f"Unpaid: <b>{len(outstanding)}</b> · Not marked: <b>{unmarked}</b>"]
+    rows = []
+    for sale, _ in outstanding[page * 8:(page + 1) * 8]:
+        number = int(sale["number"])
+        lines.append(f"#{number} · {html.escape(str(sale.get('customer', 'Customer')))} · "
+                     f"{html.escape(money(sale.get('total', 0), sale.get('currency')))}")
+        rows.append([btn(f"Open unpaid order #{number}", f"order:{number}")])
+    navigation = []
+    if page > 0:
+        navigation.append(btn("◀ Previous", f"orderpage:{page - 1}"))
+    if (page + 1) * 8 < len(outstanding):
+        navigation.append(btn("Next ▶", f"orderpage:{page + 1}"))
+    if navigation:
+        rows.append(navigation)
+    lines.append("\nSee Sales History to open other orders. Only the latest 100 receipts are kept. "
+                 "Statuses are set by you; payments are not verified by the bot.")
+    await say(chat, "\n".join(lines), rows or None)
+
+
+async def show_order(chat: int, uid: int, number: int) -> None:
+    sale = await find_sale(uid, number)
+    if not sale:
+        return await say(chat, "This order was not found in your latest 100 receipts.")
+    status = await redis("HGET", f"r:status:{uid}", number)
+    status_text = {"paid": "Paid (you marked it)", "unpaid": "Unpaid (you marked it)"}.get(status, "Not marked")
+    lines = [f"📦 <b>Order #{number}</b>", f"Customer: {html.escape(str(sale.get('customer', 'Customer')))}"]
+    for item in sale.get("items", []):
+        try:
+            name, quantity, unit = item
+            lines.append(f"• {html.escape(str(name))} × {int(quantity)} · "
+                         f"{html.escape(money(int(quantity) * decimal_amount(unit), sale.get('currency')))}")
+        except (ValueError, InvalidOperation, TypeError):
             continue
-    await say(chat, "\n".join(lines))
+    lines.extend([f"\nTotal: <b>{html.escape(money(sale.get('total', 0), sale.get('currency')))}</b>",
+                  f"Status: <b>{status_text}</b>", "This status is not a bank payment confirmation."])
+    rows = [[btn("Mark unpaid", f"status:unpaid:{number}"), btn("Mark paid", f"status:paid:{number}")]]
+    if status == "unpaid":
+        rows.append([btn("💬 Prepare reminder", f"remind:{number}")])
+    await say(chat, "\n".join(lines), rows)
+
+
+async def mark_order(chat: int, uid: int, number: int, status: str) -> None:
+    if status not in ("paid", "unpaid") or not await find_sale(uid, number):
+        return await say(chat, "This order was not found in your latest 100 receipts.")
+    await redis("HSET", f"r:status:{uid}", number, status)
+    await show_order(chat, uid, number)
+
+
+async def prepare_reminder(chat: int, uid: int, number: int) -> None:
+    sale = await find_sale(uid, number)
+    if not sale or await redis("HGET", f"r:status:{uid}", number) != "unpaid":
+        return await say(chat, "Mark an order as unpaid before preparing a reminder.")
+    name = html.escape(str(sale.get("customer", "Customer")))
+    total = html.escape(money(sale.get("total", 0), sale.get("currency")))
+    business = html.escape(str((await get_business(uid)).get("name", "My Business")))
+    await say(chat, f"💬 <b>Reminder ready to copy and send</b>\n\n"
+                    f"Hello {name}, this is a reminder about order #{number} from {business}. "
+                    f"The order total is {total}. Please contact us when you have made payment. Thank you!\n\n"
+                    "Send this message to your customer yourself.")
 
 
 async def sales_summary(chat: int, uid: int) -> None:
     records = await redis("LRANGE", f"r:sales:{uid}", 0, 99) or []
     today = datetime.now(timezone.utc).astimezone().date()
-    today_total = 0.0
-    all_total = 0.0
+    today_total = Decimal("0")
+    all_total = Decimal("0")
     today_count = 0
     for raw in records:
         try:
             sale = json.loads(raw)
-            amount = float(sale.get("total", 0))
+            amount = decimal_amount(sale.get("total", 0))
             all_total += amount
             sale_date = datetime.fromisoformat(sale["date"]).astimezone().date()
             if sale_date == today:
@@ -536,6 +752,14 @@ async def broadcast(message_id: int, cursor: str) -> None:
     await say(ADMIN, f"✅ Broadcast batch sent ({sent})." if done else f"Batch sent ({sent}). Continue?", None if done else [[btn("▶️ Next batch", f"bc:{message_id}:{next_cursor}")] ])
 
 
+async def logo_menu(chat: int, uid: int) -> None:
+    if not await is_pro(uid):
+        await say(chat, "🖼 Custom logos are part of Premium. Choose Premium to see the price.")
+        return
+    await say(chat, "🖼 <b>Your logo</b>\nUpload a photo under 5 MB. It will appear on your premium receipts.",
+              [[btn("Upload logo", "logo"), btn("Remove logo", "logo:remove")]])
+
+
 async def on_message(message: dict) -> None:
     chat = message["chat"]["id"]
     user_id = message["from"]["id"]
@@ -558,7 +782,22 @@ async def on_message(message: dict) -> None:
     state = await redis("GET", state_key)
 
     if message.get("photo"):
-        if await is_pro(user_id) and state == "custom":
+        if state == "logo" and await is_pro(user_id):
+            photo = message["photo"][-1]
+            if photo.get("file_size", 0) > 5_000_000:
+                return await say(chat, "Please send a photo under 5 MB, or /cancel.")
+            try:
+                raw = await download_telegram_file(photo["file_id"])
+                with Image.open(io.BytesIO(raw)) as image:
+                    if image.width * image.height > 16_000_000:
+                        raise ValueError("Logo dimensions are too large")
+                    image.verify()
+            except (ValueError, OSError):
+                return await say(chat, "I couldn't read that image. Send a photo under 5 MB, or /cancel.")
+            await redis("SET", f"r:logo:{user_id}", photo["file_id"])
+            await redis("DEL", state_key)
+            await say(chat, "✅ Logo saved. It will appear on your premium receipts.")
+        elif await is_pro(user_id) and state == "custom":
             await tg("forwardMessage", {"chat_id": ADMIN, "from_chat_id": chat, "message_id": message["message_id"]})
             await say(ADMIN, f"🖌 Design request from <code>{user_id}</code>")
             await redis("DEL", state_key)
@@ -567,8 +806,12 @@ async def on_message(message: dict) -> None:
             await welcome(chat, language)
         return
 
-    if text == "🎨 Designs":
+    if text == "🎨 Designs" or text == "/designs":
         await designs(chat, user_id, 0)
+    elif text == "🖼 My Logo" or text == "/logo":
+        await logo_menu(chat, user_id)
+    elif text == "📦 Orders" or text == "/orders":
+        await orders(chat, user_id)
     elif text == "👤 Profile":
         premium = await is_pro(user_id)
         profile = await get_business(user_id)
@@ -589,7 +832,7 @@ async def on_message(message: dict) -> None:
     elif text in (language[5], "/language"):
         await say(chat, "🌍 Choose your language:", [[btn(value[0], f"lang:{key}")] for key, value in LANGUAGES.items()])
     elif text in (language[6], "/help"):
-        await say(chat, f"<b>How to create a receipt</b>\nSend the customer's name, then each item on a new line.\n\n{EXAMPLE}\n\nCommands: /new /business /history /summary /premium /terms")
+        await say(chat, f"<b>How to create a receipt</b>\nSend the customer's name, then each item on a new line.\n\n{EXAMPLE}\n\nChoose 🎨 Designs to preview 24 styles. Open 📦 Orders to mark payment status and prepare reminders.\n\nCommands: /new /business /designs /logo /orders /history /summary /premium /terms")
     elif text == "/paysupport":
         await say(chat, f"Payment help: {html.escape(SUPPORT_CONTACT)}")
     elif text == "/terms":
@@ -614,7 +857,35 @@ async def handle_callback(callback: dict) -> None:
     message = callback.get("message") or {}
     chat = message.get("chat", {}).get("id", user_id)
 
-    if data.startswith("page:"):
+    if message.get("chat", {}).get("type") != "private" or chat != user_id:
+        return
+    if data.startswith("historypage:"):
+        value = data.partition(":")[2]
+        if value.isdigit():
+            await sales_history(chat, user_id, int(value))
+    elif data.startswith("orderpage:"):
+        value = data.partition(":")[2]
+        if value.isdigit():
+            await orders(chat, user_id, int(value))
+    elif data.startswith("order:"):
+        value = data.partition(":")[2]
+        if value.isdigit():
+            await show_order(chat, user_id, int(value))
+    elif data.startswith("status:"):
+        parts = data.split(":")
+        if len(parts) == 3 and parts[2].isdigit():
+            await mark_order(chat, user_id, int(parts[2]), parts[1])
+    elif data.startswith("remind:"):
+        value = data.partition(":")[2]
+        if value.isdigit():
+            await prepare_reminder(chat, user_id, int(value))
+    elif data == "logo" and await is_pro(user_id):
+        await redis("SET", f"r:state:{user_id}", "logo", "EX", 600)
+        await say(chat, "🖼 Send your logo as a photo under 5 MB, or /cancel.")
+    elif data == "logo:remove" and await is_pro(user_id):
+        await redis("DEL", f"r:logo:{user_id}")
+        await say(chat, "✅ Logo removed from future receipts.")
+    elif data.startswith("page:"):
         await designs(chat, user_id, int(data[5:]) % 3)
     elif data.startswith("pick:"):
         await pick(chat, user_id, int(data[5:]) % 24)
